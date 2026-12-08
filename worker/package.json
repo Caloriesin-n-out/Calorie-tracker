@@ -2,7 +2,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node tests/source-safety.test.mjs && node tests/worker.test.mjs && node tests/shared-backend.test.mjs && node tests/shared-routes.test.mjs",
+    "test": "node tests/source-safety.test.mjs && node tests/worker.test.mjs && node tests/shared-backend.test.mjs && node tests/shared-routes.test.mjs && node tests/garmin.test.mjs",
     "check:source": "node tests/source-safety.test.mjs",
     "deploy": "node scripts/deploy-blocked.mjs"
   }

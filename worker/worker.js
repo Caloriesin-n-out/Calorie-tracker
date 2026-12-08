@@ -24,6 +24,14 @@ var worker_default = {
       if (url.pathname.startsWith("/api/")) {
         if (!await keyOk(request.headers.get("X-App-Key"), env.APP_KEY)) return json({ error: "Wrong or missing app key." }, 401, request, env);
         if (url.pathname === "/api/status") return json(await status(env), 200, request, env);
+        if (url.pathname === "/api/garmin/activities") {
+          if (request.method !== "GET") return json({ error: "Use GET." }, 405, request, env);
+          return json(await garminActivities(env, url.searchParams.get("from"), url.searchParams.get("to")), 200, request, env);
+        }
+        if (url.pathname === "/api/garmin/add") {
+          if (request.method !== "POST") return json({ error: "Use POST." }, 405, request, env);
+          return json(await garminAdd(env, await request.json().catch(() => ({}))), 200, request, env);
+        }
         if (url.pathname === "/api/shared-tasks/status") {
           if (request.method !== "GET") return json({ error: "Use GET." }, 405, request, env);
           return json(await sharedStatus(env), 200, request, env);
@@ -43,9 +51,9 @@ var worker_default = {
         if (url.pathname.startsWith("/api/shared-tasks/")) {
           if (request.method !== "POST") return json({ error: "Use POST." }, 405, request, env);
           const action = url.pathname.slice("/api/shared-tasks/".length);
-          if (!["select", "add", "done", "reopen"].includes(action)) return json({ error: "Not found." }, 404, request, env);
+          if (!["select", "add", "done", "reopen", "create-list", "extras"].includes(action)) return json({ error: "Not found." }, 404, request, env);
           const body = await request.json().catch(() => ({}));
-          return json(action === "select" ? await sharedSelect(env, body) : await sharedAction(env, action, body), 200, request, env);
+          return json(action === "select" ? await sharedSelect(env, body) : action === "create-list" ? await sharedCreateList(env, body) : action === "extras" ? await sharedSetExtras(env, body) : await sharedAction(env, action, body), 200, request, env);
         }
 
         if (url.pathname === "/api/days") return json(await days(env, url), 200, request, env);
@@ -2150,6 +2158,76 @@ worker_default.fetch=async function(request,env,ctx) {
   throw fail('This connection only permits Golf round completion and connection checks.',403,true);
  }catch(e){return reply({error:e.message},e.status||500)}
 };
+/* ---------------- Garmin Connect (personal API key, read only) ---------------- */
+// The key lives only in the GARMIN_API_KEY secret. Garmin activities are read, never written back.
+const GARMIN_BASE = 'https://personal.connectapi.garmin.com';
+async function garminToken(env, fresh = false) {
+  if (!env.GARMIN_API_KEY) throw fail('Garmin is not connected on the Worker yet.', 409, true);
+  if (!fresh) { const c = await env.TOKENS.get('garmin:token'); if (c) return c; }
+  const res = await fetch(GARMIN_BASE + '/personalapitoken-service/personal-api/personal-api-key/token', { method: 'POST', headers: { Authorization: 'ApiKey ' + env.GARMIN_API_KEY, Accept: '*/*' } });
+  if (!res.ok) throw fail(`Garmin did not accept the key (HTTP ${res.status}). Garmin may be down, or the key expired or was removed.`, 502, true);
+  const t = (await res.text()).trim();
+  if (!t || t.length > 4000 || /\s/.test(t)) throw fail('Garmin returned an unexpected token reply.', 502, true);
+  await env.TOKENS.put('garmin:token', t, { expirationTtl: 300 });
+  return t;
+}
+function garminKind(typeKey) {
+  const k = String(typeKey || '').toLowerCase();
+  if (/running/.test(k) && !/virtual/.test(k)) return 'Run';
+  if (k === 'golf') return 'Golf';
+  if (/^(tennis|padel|pickleball|racquet|racket)/.test(k)) return 'Racket';
+  return '';
+}
+function garminMap(a) {
+  const kind = garminKind(a?.activityType?.typeKey);
+  if (!kind || !a.activityId || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(a.startTimeGMT || '') || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(a.startTimeLocal || '')) return null;
+  const num = v => Number.isFinite(+v) && v !== null && v !== '' ? +v : null;
+  const startMs = Date.parse(a.startTimeGMT.replace(' ', 'T') + 'Z');
+  const durationS = num(a.elapsedDuration) ?? num(a.duration);
+  if (!Number.isFinite(startMs) || !durationS || durationS <= 0) return null;
+  return { id: String(a.activityId), kind, type: a.activityType.typeKey, name: String(a.activityName || '').slice(0, 80), startLocal: a.startTimeLocal, date: a.startTimeLocal.slice(0, 10), start: new Date(startMs).toISOString(), end: new Date(startMs + durationS * 1000).toISOString(), durationS: Math.round(durationS), movingS: num(a.movingDuration) === null ? null : Math.round(a.movingDuration), calories: num(a.calories) === null ? null : Math.round(a.calories), avgHR: num(a.averageHR) === null ? null : Math.round(a.averageHR), maxHR: num(a.maxHR) === null ? null : Math.round(a.maxHR), distanceM: num(a.distance) === null ? null : Math.round(a.distance) };
+}
+async function garminActivities(env, from, to) {
+  if (!/^\d{4}-\d\d-\d\d$/.test(from || '') || !/^\d{4}-\d\d-\d\d$/.test(to || '') || to < from || Date.parse(to) - Date.parse(from) > 45 * 864e5) throw fail('Bad date range.', 400, true);
+  const get = async token => fetch(GARMIN_BASE + '/activitylist-service/activities/search/activities?' + new URLSearchParams({ start: '0', limit: '100' }), { headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' } });
+  let res = await get(await garminToken(env));
+  if (res.status === 401 || res.status === 403) res = await get(await garminToken(env, true));
+  if (!res.ok) throw fail(`Garmin activities could not be read (HTTP ${res.status}).`, 502, true);
+  const data = await res.json().catch(() => null);
+  const rows = Array.isArray(data) ? data : data && typeof data === 'object' ? (Object.values(data).find(Array.isArray) || []) : [];
+  const activities = rows.map(garminMap).filter(a => a && a.date >= from && a.date <= to).sort((a, b) => a.start.localeCompare(b.start));
+  return { activities, at: Date.now() };
+}
+function garminFmt(a) {
+  const m = Math.round(a.durationS / 60), t = m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m} min`;
+  return [t, a.distanceM && a.kind === 'Run' ? `${(a.distanceM / 1000).toFixed(2)} km` : '', a.calories ? `${a.calories} kcal` : '', a.avgHR ? `HR ${a.avgHR} avg${a.maxHR ? ' / ' + a.maxHR + ' max' : ''}` : ''].filter(Boolean).join(' · ');
+}
+// One calendar entry per Garmin activity ID: a fixed event ID makes retries and a second device harmless.
+async function garminAdd(env, b) {
+  const id0 = String(b.activityId || '');
+  if (!/^\d{5,20}$/.test(id0)) throw fail('A Garmin activity ID is required.', 400, true);
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Madrid' }), from = new Date(Date.now() - 14 * 864e5).toLocaleDateString('en-CA', { timeZone: 'Europe/Madrid' });
+  const a = (await garminActivities(env, from, today)).activities.find(x => x.id === id0);
+  if (!a) throw fail('That Garmin activity was not found in the last 14 days.', 404, true);
+  const title = { Run: 'Run', Golf: 'Golf', Racket: ['Tennis', 'Padel'].includes(b.title) ? b.title : 'Tennis' }[a.kind];
+  if (a.kind === 'Run' && (a.durationS < 300 || (a.distanceM || 0) < 500)) throw fail('Too short to count as a run.', 422, true);
+  if (Date.parse(a.end) > Date.now() + 5 * 60e3) throw fail('That activity is not finished.', 422, true);
+  const key = 'garmin|' + a.id, marker = '[myday-activity:garmin-' + a.id + ']';
+  const id = 'ga' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))), x => x.toString(16).padStart(2, '0')).join('');
+  const path = 'calendars/primary/events/' + id;
+  const result = ev => {
+    if (ev.status === 'cancelled') return { canceled: true, eventId: id };
+    if (ev.extendedProperties?.private?.garminActivity !== a.id) throw fail('This calendar ID is already in use. No event was changed.', 409, true);
+    return { event: mapEvent(ev, 'Primary'), existing: true };
+  };
+  try { return result(await gcal(env, path)); } catch (e) { if (e.googleStatus !== 404) throw e; }
+  const linked = await gcal(env, 'calendars/primary/events?' + new URLSearchParams({ q: marker, maxResults: '5', showDeleted: 'false' }));
+  const dup = (linked.items || []).find(ev => ev.status !== 'cancelled' && String(ev.description || '').includes(marker));
+  if (dup) return { event: mapEvent(dup, 'Primary'), existing: true };
+  const ev = { id, summary: title, start: { dateTime: a.start, timeZone: 'Europe/Madrid' }, end: { dateTime: a.end, timeZone: 'Europe/Madrid' }, description: 'Completed activity from Garmin.\n' + garminFmt(a) + '\n' + marker, extendedProperties: { private: { garminActivity: a.id } } };
+  try { const r = await gcal(env, 'calendars/primary/events?sendUpdates=none', { method: 'POST', body: JSON.stringify(ev) }); return { event: mapEvent(r, 'Primary'), created: true }; }
+  catch (e) { if (e.googleStatus === 409) return result(await gcal(env, path)); throw e; }
+}
 /* ---------------- Shared Google Tasks and read-only calendar ---------------- */
 // Additive shared-account connector. No credential values belong in this source.
 const SHARED_EMAIL = 'anaymatti@gmail.com';
@@ -2180,7 +2258,7 @@ async function sharedConfig(env) { return (await env.TOKENS.get(SHARED_CONFIG, '
 async function sharedStatus(env) {
   const identity = await env.TOKENS.get(SHARED_IDENTITY, 'json');
   const config = await sharedConfig(env);
-  return { connected: !!(await env.TOKENS.get('refreshToken:shared-tasks')), account: identity?.email || null, list: config ? { id: config.listId, title: config.listTitle } : null };
+  return { connected: !!(await env.TOKENS.get('refreshToken:shared-tasks')), account: identity?.email || null, list: config ? { id: config.listId, title: config.listTitle } : null, extraLists: config && Array.isArray(config.extraLists) ? config.extraLists : [] };
 }
 async function sharedGoogle(env, service, path, init = {}) {
   const token = await accessToken(env, SHARED_SERVICE);
@@ -2223,7 +2301,8 @@ async function sharedSelect(env, body) {
   if (!selected) throw fail('That list is not available in the shared account.', 403, true);
   const identity = await env.TOKENS.get(SHARED_IDENTITY, 'json');
   if (!identity?.sub || identity.email !== SHARED_EMAIL) throw fail('Reconnect the shared account first.', 409, true);
-  const config = { listId: selected.id, listTitle: selected.title, accountSub: identity.sub };
+  const old = await sharedConfig(env);
+  const config = { listId: selected.id, listTitle: selected.title, accountSub: identity.sub, extraLists: ((old && old.extraLists) || []).filter(x => x.id !== selected.id) };
   await env.TOKENS.put(SHARED_CONFIG, JSON.stringify(config));
   return { account: SHARED_EMAIL, list: selected };
 }
@@ -2251,29 +2330,72 @@ async function sharedTasks(env, url) {
   const config = await requireSharedList(env);
   const items = await sharedPages(env, 'tasks', `lists/${encodeURIComponent(config.listId)}/tasks`, { maxResults: '100', showCompleted: 'true', showHidden: 'true', showDeleted: 'true' });
   const rows = items.filter(x => !x.deleted).map(x => mapGoogleTask(x, config.listId));
-  return { account: SHARED_EMAIL, list: { id: config.listId, title: config.listTitle }, open: rows.filter(x => x.status !== 'Done'), doneOn: rows.filter(x => x.status === 'Done' && x.done === date), at: Date.now() };
+  // Extra shared lists (optional). A failing extra list is reported on its own and never hides the main list.
+  const extras = [];
+  for (const x of (config.extraLists || [])) {
+    try {
+      const it = await sharedPages(env, 'tasks', `lists/${encodeURIComponent(x.id)}/tasks`, { maxResults: '100', showCompleted: 'true', showHidden: 'true', showDeleted: 'true' });
+      const r = it.filter(t => !t.deleted).map(t => mapGoogleTask(t, x.id));
+      extras.push({ list: { id: x.id, title: x.title }, open: r.filter(t => t.status !== 'Done'), doneOn: r.filter(t => t.status === 'Done' && t.done === date) });
+    } catch (e) { extras.push({ list: { id: x.id, title: x.title }, open: [], doneOn: [], error: String((e && e.message) || 'Could not load this list.') }); }
+  }
+  return { account: SHARED_EMAIL, list: { id: config.listId, title: config.listTitle }, open: rows.filter(x => x.status !== 'Done'), doneOn: rows.filter(x => x.status === 'Done' && x.done === date), extras, at: Date.now() };
+}
+async function sharedCreateList(env, body) {
+  const config = await requireSharedList(env);
+  const title = String(body.title || '').trim();
+  if (!title || title.length > 100) throw fail('Give the list a name (up to 100 characters).', 400, true);
+  const existing = await sharedLists(env);
+  if (existing.lists.some(x => x.title.toLowerCase() === title.toLowerCase())) throw fail('A list with that name already exists. Choose it in the list chooser instead.', 409, true);
+  const created = await sharedGoogle(env, 'tasks', 'users/@me/lists', { method: 'POST', body: JSON.stringify({ title }) });
+  const list = { id: created.id, title: created.title || title };
+  const extraLists = [...(config.extraLists || []), list];
+  await env.TOKENS.put(SHARED_CONFIG, JSON.stringify({ ...config, extraLists }));
+  return { account: SHARED_EMAIL, list, extraLists };
+}
+async function sharedSetExtras(env, body) {
+  const config = await requireSharedList(env);
+  const ids = Array.isArray(body.listIds) ? body.listIds.map(String) : null;
+  if (!ids || ids.length > 20 || ids.some(x => !x || x.length > 1000)) throw fail('Choose lists from the shared account.', 400, true);
+  const available = await sharedLists(env);
+  const extraLists = [];
+  for (const id of ids) {
+    if (id === config.listId || extraLists.some(x => x.id === id)) continue;
+    const found = available.lists.find(x => x.id === id);
+    if (!found) throw fail('One of those lists is not available in the shared account.', 403, true);
+    extraLists.push({ id: found.id, title: found.title });
+  }
+  await env.TOKENS.put(SHARED_CONFIG, JSON.stringify({ ...config, extraLists }));
+  return { account: SHARED_EMAIL, extraLists };
+}
+function sharedTargetList(config, listId) {
+  if (!listId || listId === config.listId) return { id: config.listId, title: config.listTitle };
+  const x = (config.extraLists || []).find(e => e.id === listId);
+  if (!x) throw fail('That list is not selected for MyDay. Refresh the shared lists first.', 400, true);
+  return x;
 }
 async function sharedAction(env, action, body) {
   const config = await requireSharedList(env);
-  const base = `lists/${encodeURIComponent(config.listId)}/tasks`;
+  const target = sharedTargetList(config, body.listId);
+  const base = `lists/${encodeURIComponent(target.id)}/tasks`;
   if (action === 'add') {
     const title = String(body.title || '').trim();
     if (!title || title.length > 200) throw fail('Give the task a title (up to 200 characters).', 400, true);
     if (body.due && !validSharedDay(body.due)) throw fail('Bad due date.', 400, true);
     // No CRM/mail notes or person/type metadata are copied into the shared account.
     const created = await sharedGoogle(env, 'tasks', base, { method: 'POST', body: JSON.stringify({ title, ...(body.due ? { due: `${body.due}T00:00:00.000Z` } : {}) }) });
-    return { task: mapGoogleTask(created, config.listId) };
+    return { task: mapGoogleTask(created, target.id) };
   }
   if (!['done', 'reopen'].includes(action)) throw fail('Not found.', 404, true);
   const taskId = String(body.upstreamId || '');
-  if (!taskId || taskId.length > 1000 || body.listId !== config.listId) throw fail('Refresh the selected shared task list first.', 400, true);
+  if (!taskId || taskId.length > 1000 || body.listId !== target.id) throw fail('Refresh the selected shared task list first.', 400, true);
   if (!body.etag || typeof body.etag !== 'string' || /[\r\n]/.test(body.etag)) throw fail('Refresh this task before changing it.', 409, true);
   const path = `${base}/${encodeURIComponent(taskId)}`;
   const current = await sharedGoogle(env, 'tasks', path);
   if (current.deleted || current.etag !== body.etag) throw fail('This task changed on another device. Refresh before changing it again.', 409, true);
   const patch = action === 'done' ? { status: 'completed' } : { status: 'needsAction', completed: null };
   const updated = await sharedGoogle(env, 'tasks', path, { method: 'PATCH', headers: { 'If-Match': current.etag }, body: JSON.stringify(patch) });
-  return { task: mapGoogleTask(updated, config.listId) };
+  return { task: mapGoogleTask(updated, target.id) };
 }
 async function sharedCalendar(env, url) {
   const from = Date.parse(url.searchParams.get('from') || ''), to = Date.parse(url.searchParams.get('to') || '');
@@ -2286,3 +2408,4 @@ async function sharedCalendar(env, url) {
   const events = items.map(e => { const x = mapEvent(e, name); return x ? { ...x, calendarId: id, source: 'shared-google', readOnly: true } : null; }).filter(e => e && e.start);
   return { events, errors: [], calendars: [name], calendarList: [{ id, summary: name, primary: true, accessRole: 'reader', source: 'shared-google', readOnly: true }], at: Date.now() };
 }
+
