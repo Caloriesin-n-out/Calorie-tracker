@@ -24,7 +24,7 @@ globalThis.fetch=async(u,opts={})=>{network.push({u:String(u),opts});return hand
 const J=(x,s=200)=>new Response(JSON.stringify(x),{status:s});
 const request=(path,{body,method,key=env.APP_KEY,origin='https://mydayappmh.github.io'}={})=>worker.fetch(new Request('https://fixture.invalid'+path,{method:method||(body?'POST':'GET'),headers:{'X-App-Key':key,Origin:origin,'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})}),env,{});
 assert.equal((await request('/api/shared-tasks/status',{key:''})).status,401);
-let r=await request('/api/shared-tasks/status');assert.equal(r.status,200);assert.deepEqual(await r.json(),{connected:false,account:null,list:null});
+let r=await request('/api/shared-tasks/status');assert.equal(r.status,200);assert.deepEqual(await r.json(),{connected:false,account:null,list:null,extraLists:[]});
 assert.equal((await request('/api/shared-tasks/status',{method:'POST'})).status,405);
 assert.equal((await request('/api/shared-tasks/nonsense',{body:{}})).status,404);
 assert.equal((await request('/api/shared-tasks/lists')).status,409);
