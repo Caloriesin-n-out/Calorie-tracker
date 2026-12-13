@@ -2523,3 +2523,4 @@ async function sharedCalendar(env, url) {
   const events = items.map(e => { const x = mapEvent(e, name); return x ? { ...x, calendarId: id, source: 'shared-google', readOnly: true } : null; }).filter(e => e && e.start);
   return { events, errors: [], calendars: [name], calendarList: [{ id, summary: name, primary: true, accessRole: 'reader', source: 'shared-google', readOnly: true }], at: Date.now() };
 }
+
