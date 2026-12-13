@@ -62,7 +62,7 @@ var worker_default = {
         if (url.pathname === "/api/calendar") return json(await calendar(env, url), 200, request, env);
         if (url.pathname === "/api/tasks") return json(await tasks(env, url), 200, request, env);
         if (url.pathname === "/api/mail/inbox") return json(await mailInbox(env), 200, request, env);
-        if (["/api/mail/threads", "/api/mail/message", "/api/calendar/add", "/api/calendar/complete", "/api/meetings/new", "/api/crypto/search", "/api/crypto/quotes", "/api/restaurants/list", "/api/restaurants/update", "/api/restaurants/add", "/api/restaurants/archive", "/api/restaurants/share", "/api/visits/list", "/api/visits/add", "/api/visits/delete", "/api/bookings/scan", "/api/bookings/deliver", "/api/bookings/deliveries", "/api/bookings/ack", "/api/bookings/restore", "/api/bookreq/add", "/api/bookreq/status", "/api/bookreq/cancel"].includes(url.pathname)) {
+        if (["/api/mail/threads", "/api/mail/message", "/api/calendar/add", "/api/calendar/complete", "/api/meetings/new", "/api/crypto/search", "/api/crypto/quotes", "/api/restaurants/list", "/api/restaurants/update", "/api/restaurants/add", "/api/restaurants/archive", "/api/restaurants/share", "/api/restaurants/recommendations", "/api/visits/list", "/api/visits/add", "/api/visits/delete", "/api/bookings/scan", "/api/bookings/deliver", "/api/bookings/deliveries", "/api/bookings/ack", "/api/bookings/restore", "/api/bookreq/add", "/api/bookreq/status", "/api/bookreq/cancel"].includes(url.pathname)) {
           if (request.method !== "POST") return json({ error: "Use POST." }, 405, request, env);
           const body = await request.json().catch(() => ({}));
           const fn = {
@@ -78,6 +78,7 @@ var worker_default = {
             "/api/restaurants/add": restaurantAdd,
             "/api/restaurants/archive": restaurantArchive,
             "/api/restaurants/share": restaurantShare,
+            "/api/restaurants/recommendations": restaurantRecommendations,
             "/api/visits/list": visitList,
             "/api/visits/add": visitAdd,
             "/api/visits/delete": visitDelete,
@@ -971,6 +972,7 @@ function mapRestaurant(p) {
     autoBook: AUTO_YES.includes(pr["Auto booking"]?.select?.name || ""),
     cardStatus: cardStatus(pr["Card needed"]?.select?.name || "Unknown", pr["Auto booking"]?.select?.name || ""),
     address: text(pr.Address?.rich_text),
+    exactMap: exactMapsLink(pr["Exact Maps pin"]?.url),
     hours: text(pr["Opening hours"]?.rich_text),
     myNotes: text(pr["My notes"]?.rich_text)
   };
@@ -1048,6 +1050,11 @@ function restaurantProps(b, creating = false) {
   }
   if (has("autoNotes")) out["Auto booking notes"] = rtext(b.autoNotes);
   if (has("address")) out.Address = rtext(b.address, 200);
+  if (has("exactMap")) {
+    const url = exactMapsLink(b.exactMap);
+    if (b.exactMap && !url) bad("Use a specific Google Maps place link, not a search or directions link.");
+    out["Exact Maps pin"] = { url: url || null };
+  }
   if (has("hours")) out["Opening hours"] = rtext(b.hours, 700);
   if (has("myNotes")) out["My notes"] = rtext(b.myNotes, 1900);
   if (has("rating")) {
@@ -1096,7 +1103,13 @@ __name(restaurantList, "restaurantList");
 async function restaurantUpdate(env, b) {
   restaurantDb(env);
   if (!isPageId(b.id)) throw fail("Need a restaurant id.", 400, true);
-  const properties = restaurantProps(b.fields && typeof b.fields === "object" ? b.fields : {});
+  const fields = b.fields && typeof b.fields === "object" ? b.fields : {};
+  const properties = restaurantProps(fields);
+  if (!("exactMap" in fields) && ["name", "city", "address"].some(k => k in fields)) {
+    // A new address or branch must not inherit the previous venue's pin.
+    const before = mapRestaurant(await notion(env, `pages/${b.id}`));
+    if (before.exactMap && ["name", "city", "address"].some(k => k in fields && plain(fields[k]) !== plain(before[k]))) properties["Exact Maps pin"] = { url: null };
+  }
   if (!Object.keys(properties).length) throw fail("Nothing to change.", 400, true);
   try {
     return { restaurant: mapRestaurant(await notion(env, `pages/${b.id}`, "PATCH", { properties })) };
@@ -1137,6 +1150,55 @@ function guessCity(s) {
 }
 __name(guessCity, "guessCity");
 var plain = /* @__PURE__ */ __name((s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(), "plain");
+function exactMapsLink(raw) {
+  try {
+    const u = new URL(String(raw || ""));
+    if (u.protocol !== "https:" || u.username || u.password || u.port || u.href.length > 1800) return "";
+    if (!/^(?:(?:www|maps)\.)?google\.(?:com|es|at|co\.uk|de|fr|it|pt|ch|nl)$/.test(u.hostname)) return "";
+    const placeId = u.searchParams.get("query_place_id") || (u.searchParams.get("q") || "").match(/^place_id:([\w-]+)$/)?.[1];
+    const cid = u.searchParams.get("cid") || u.searchParams.get("ludocid");
+    if (/^[A-Za-z0-9_-]{15,200}$/.test(placeId || "") && /^\/(?:maps(?:\/search)?|search)\/?$/.test(u.pathname)) {
+      return "https://www.google.com/maps/search/?" + new URLSearchParams({ api: "1", query: (u.searchParams.get("query") || "Place").slice(0, 150), query_place_id: placeId });
+    }
+    if (/^\d{5,25}$/.test(cid || "") && /^\/(?:maps|search)\/?$/.test(u.pathname)) return "https://www.google.com/maps?cid=" + cid;
+    const f = u.pathname.match(/\/data=.*?!1s0x[0-9a-f]+:0x([0-9a-f]+)(?=[!/?]|$)/i);
+    if (/^\/maps\/place\//.test(u.pathname) && f) return "https://www.google.com/maps?cid=" + BigInt("0x" + f[1]).toString();
+  } catch { /* non-place link */ }
+  return "";
+}
+function mapLinkKey(raw) {
+  const safe = exactMapsLink(raw);
+  if (!safe) return "";
+  const u = new URL(safe);
+  return u.searchParams.get("query_place_id") || u.searchParams.get("cid") || "";
+}
+async function resolveMapsShare(link) {
+  // Follow only known Google URLs; a share link is external input, not permission
+  // for the Worker to fetch arbitrary redirect targets.
+  let u = new URL(link);
+  for (let i = 0; i < 6; i++) {
+    if (!/^(?:maps\.app\.goo\.gl|goo\.gl|g\.co|share\.google|(?:(?:www|maps|consent)\.)?google\.(?:com|es|at|co\.uk|de|fr|it|pt|ch|nl))$/.test(u.hostname) || u.username || u.password || u.port) return {};
+    u.protocol = "https:";
+    if (u.hostname.startsWith("consent.google.") && u.searchParams.get("continue")) { u = new URL(u.searchParams.get("continue")); continue; }
+    const data = placeFromMapsUrl(u.href), exactMap = exactMapsLink(u.href);
+    if (exactMap && data.name && data.address) return { ...data, exactMap };
+    const res = await fetch(u.href, { redirect: "manual", headers: { "Accept-Language": "en" }, signal: AbortSignal.timeout(6000) });
+    if (res.status >= 300 && res.status < 400 && res.headers.has("location")) { u = new URL(res.headers.get("location"), u); continue; }
+    let ogName = "", ogAddress = "";
+    if (res.ok) {
+      const html = (await res.text()).slice(0, 250000);
+      const meta = prop => (html.match(new RegExp(`<meta[^>]+(?:property|itemprop)="${prop}"[^>]+content="([^"]*)"`, "i")) || [])[1] || "";
+      const title = meta("og:title") || (html.match(/<title[^>]*>([^<]{2,180})<\/title>/i) || [])[1] || "";
+      ogName = decodeEntities(title).replace(/\s*[-–·]\s*Google\s*Maps.*$/i, "").trim();
+      if (/^Google(?: Maps| Search)?$/i.test(ogName) || ogName.length < 2 || u.pathname === "/search") ogName = "";
+      const desc = decodeEntities(meta("og:description") || meta("description"));
+      const tail = desc.split("·").at(-1)?.trim() || "";
+      if (/,/.test(tail) && /\d/.test(tail)) ogAddress = tail;
+    }
+    return { name: ogName || data.name, address: ogAddress || data.address, exactMap };
+  }
+  return {};
+}
 function placeFromMapsUrl(u) {
   try {
     let url = new URL(u);
@@ -1166,28 +1228,50 @@ async function restaurantShare(env, b) {
     } catch {
     }
   }
-  if (link && (!name || !address)) {
-    try {
-      const res = await fetch(link, { redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Accept-Language": "en", Cookie: "CONSENT=YES+" }, signal: AbortSignal.timeout(6e3) });
-      const p = placeFromMapsUrl(res.url || link);
-      name = name || p.name;
-      address = address || p.address;
-      if (!name) {
-        const t = (await res.text()).match(/<title>([^<]{2,150})<\/title>/i);
-        if (t) name = t[1].replace(/\s*[-–·]\s*Google\s*Maps.*$/i, "").trim();
-      }
-    } catch {
-    }
+  let exactMap = "";
+  if (link) {
+    const resolvedMap = await resolveMapsShare(link).catch(() => ({}));
+    if (resolvedMap.name && (resolvedMap.exactMap || !name)) name = resolvedMap.name;
+    if (resolvedMap.address && (resolvedMap.exactMap || !address)) address = resolvedMap.address;
+    exactMap = resolvedMap.exactMap || exactMapsLink(link);
   }
   name = name.replace(/\s+/g, " ").slice(0, 120);
   if (!name) throw fail("Could not read a place name from what you shared. Add it in Mesa with the + button instead.", 400, true);
-  const city = guessCity(`${address} ${name}`), resolved = { name, city, address };
-  const same = (await restaurantList(env)).restaurants.find((r) => plain(r.name) === plain(name));
-  if (same) return { restaurant: same, existing: true, resolved };
-  const notes = [address, link].filter(Boolean).join("\n").slice(0, 1900);
-  return { ...await restaurantAdd(env, { name, city, wishlist: "Want to try", why: "Shared from Google Maps", notes, ...site && isHttp(site) ? { website: site } : {} }), existing: false, resolved };
+  const city = guessCity(`${address} ${name}`), resolved = { name, city, address, exactMap };
+  const list = await restaurantList(env);
+  if (list.truncated) throw fail("Could not check the whole restaurant list. Try again before adding.", 409, true);
+  const mapKey = mapLinkKey(exactMap);
+  const pinMatch = mapKey && list.restaurants.find(r => mapLinkKey(r.exactMap) === mapKey);
+  if (pinMatch) return { restaurant: pinMatch, existing: true, resolved };
+  const names = list.restaurants.filter(r => plain(r.name) === plain(name));
+  const addressKey = a => plain(a).replace(/\b(?:calle de|calle|c de|c)\b/g, " ").replace(/\b(?:spain|espana)\b/g, "").replace(/\s+/g, " ").trim();
+  const sameAddress = exactMap && address && names.filter(r => r.address && addressKey(address) === addressKey(r.address) && (!city || !r.city || r.city === city));
+  if (sameAddress && sameAddress.length === 1) {
+    const r = sameAddress[0];
+    if (r.exactMap) return { restaurant: r, existing: true, resolved };
+    return { ...await restaurantUpdate(env, { id: r.id, fields: { exactMap } }), existing: true, resolved };
+  }
+  if (sameAddress && sameAddress.length > 1) throw fail("More than one existing entry matches this address. Verify the venue before saving its pin.", 409, true);
+  if (!exactMap && names.length) {
+    if (names.length === 1 && (!city || !names[0].city || names[0].city === city)) return { restaurant: names[0], existing: true, resolved };
+    throw fail("Several places could match that name. Share the specific Maps listing or add its address.", 409, true);
+  }
+  if (exactMap && names.some(r => !r.exactMap) && (!address || names.some(r => !r.exactMap && !r.address))) throw fail("A place with this name is already saved. Check its address before linking this pin.", 409, true);
+  const notes = [address, exactMap ? "" : link].filter(Boolean).join("\n").slice(0, 1900);
+  return { ...await restaurantAdd(env, { name, city, wishlist: "Want to try", ...(link ? { why: "Shared from Google Maps" } : {}), notes, ...(address ? { address } : {}), ...(exactMap ? { exactMap } : {}), ...site && isHttp(site) ? { website: site } : {} }), existing: false, resolved };
 }
 __name(restaurantShare, "restaurantShare");
+async function restaurantRecommendations(env, b) {
+  restaurantDb(env);
+  if (!env.MESA_STORE) throw fail("Private recommendations are unavailable.", 503, true);
+  const store = env.MESA_STORE.get(env.MESA_STORE.idFromName("restaurant-recommendations-v1"));
+  const op = b.action === "list" ? "recommendations/list" : b.action === "add" || b.action === "remove" ? "recommendations/" + b.action : "";
+  if (!op) throw fail("Choose a recommendation action.", 400, true);
+  const res = await store.fetch("https://mesa-store.internal/" + op, { method: "POST", body: JSON.stringify(b) });
+  const out = await res.json();
+  if (!res.ok) throw fail(out.error || "Private recommendations are unavailable.", res.status, true);
+  return out;
+}
 function visitsDb(env) {
   if (!env.NOTION_VISITS_DB) throw fail("The visit log is not set up on the Worker yet (NOTION_VISITS_DB).", 409, true);
   return env.NOTION_VISITS_DB;
@@ -1697,10 +1781,41 @@ class MesaStore {
       if (op === "markmsg") return await this.opMarkMsg(b);
       if (op === "msgmarks") return await this.opMsgMarks(b);
       if (op === "status") return await this.opStatus();
+      if (op.startsWith("recommendations/")) return await this.opRecommendations(op.slice(16), b);
       return jsonResp({ error: "Unknown store operation." }, 404);
     } catch (e) {
       return jsonResp({ error: String(e && e.message || e).slice(0, 300) }, 500);
     }
+  }
+  async opRecommendations(action, b) {
+    const rid = String(b.restaurantId || "").toLowerCase().replace(/-/g, "");
+    if (action === "list") {
+      const items = {};
+      let startAfter;
+      for (;;) {
+        const part = await this.ctx.storage.list({ prefix: "recs:", limit: 100, ...(startAfter ? { startAfter } : {}) });
+        for (const [key, value] of part) { items[key.slice(5)] = value; startAfter = key; }
+        if (part.size !== 100) break;
+      }
+      return jsonResp({ items }, 200);
+    }
+    if (!/^[0-9a-f]{32}$/.test(rid)) return jsonResp({ error: "Choose a saved restaurant." }, 400);
+    const name = typeof b.name === "string" ? b.name.trim().replace(/\s+/g, " ") : "";
+    const rating = b.rating == null ? null : b.rating;
+    if (action === "add" && (!name || name.length > 60 || (rating !== null && (!Number.isInteger(rating) || rating < 1 || rating > 10)))) return jsonResp({ error: "Enter a name and, if known, a whole-number rating from 1 to 10." }, 400);
+    if (action !== "add" && action !== "remove") return jsonResp({ error: "Unknown action." }, 400);
+    return await this.ctx.storage.transaction(async txn => {
+      const key = "recs:" + rid;
+      let entries = await txn.get(key) || [];
+      if (action === "add") {
+        const current = entries.find(r => plain(r.name) === plain(name));
+        if (current) Object.assign(current, { name, rating });
+        else if (entries.length < 15) entries.push({ id: crypto.randomUUID(), name, rating });
+        else return jsonResp({ error: "This place already has 15 recommendations." }, 409);
+      } else entries = entries.filter(r => r.id !== b.id);
+      if (entries.length) await txn.put(key, entries); else await txn.delete(key);
+      return jsonResp({ entries }, 200);
+    });
   }
   async opDeliver(b) {
     let key = String(b.key || "").slice(0, 160);
@@ -2408,4 +2523,3 @@ async function sharedCalendar(env, url) {
   const events = items.map(e => { const x = mapEvent(e, name); return x ? { ...x, calendarId: id, source: 'shared-google', readOnly: true } : null; }).filter(e => e && e.start);
   return { events, errors: [], calendars: [name], calendarList: [{ id, summary: name, primary: true, accessRole: 'reader', source: 'shared-google', readOnly: true }], at: Date.now() };
 }
-
