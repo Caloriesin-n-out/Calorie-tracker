@@ -55,8 +55,10 @@ globalThis.fetch = async (url, init = {}) => {
   if (url.endsWith('/v1/pages') && init.method === 'POST' && JSON.parse(init.body).parent.database_id === '54f5007a-41c1-463d-9fe3-1f4939d31fa6') return J({ id: 'v3', properties: JSON.parse(init.body).properties });
   if (url.endsWith('/pages/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1')) return J(visitPage('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1', '2026-05-01', 8));
   if (url.includes('casaorellana.example')) return new Response('<html><head><title>Restaurante Casa Orellana | Tapas en Madrid</title></head></html>');
-  if (url.includes('g.co/kgs')) { const r = new Response('<title>x</title>'); Object.defineProperty(r, 'url', { value: 'https://www.google.com/search?q=Casa+Orellana+Madrid&kgmid=%2Fg%2F11abc' }); return r; }
-  if (url.includes('maps.app.goo.gl')) { const r = new Response('<title>x</title>'); Object.defineProperty(r, 'url', { value: 'https://www.google.com/maps/place/Casa+Juli%C3%A1n+de+Tolosa,+C.+de+la+Cava+Baja,+18,+28005+Madrid/@40.41,-3.71,17z/data=!4m6' }); return r; }
+  if (url.includes('g.co/kgs')) return Response.redirect('https://www.google.com/search?q=Casa+Orellana+Madrid&kgmid=%2Fg%2F11abc');
+  if (url.includes('maps.app.goo.gl/xyz')) return Response.redirect('https://www.google.com/maps/place/Casa+Juli%C3%A1n+de+Tolosa,+C.+de+la+Cava+Baja,+18,+28005+Madrid/@40.41,-3.71,17z/data=!4m6');
+  if (url.includes('maps.app.goo.gl')) return new Response('', {status: 404});
+  if (url.includes('www.google.com/')) return new Response('');
   const dec = decodeURIComponent(url.replace(/\+/g, ' ')), body = init.body && typeof init.body === 'string' && init.body.startsWith('{') ? JSON.parse(init.body) : null;
   if (url.includes('oauth2.googleapis.com/token')) { tokenCalls.push(String(init.body)); return J({ access_token: 'AT', expires_in: 3599 }); }
   // Google Health
@@ -283,7 +285,7 @@ assert.equal(store.get('lastError') ?? null, null, 'price problems never look li
 res = await post('/api/restaurants/list', {}); r = await res.json();
 assert.equal(res.status, 200, JSON.stringify(r)); assert.deepEqual(r.restaurants.map(x => x.name), ['Far Nomo', 'Filandón'], 'follows the pagination cursor');
 assert.deepEqual(r.restaurants[0], { id: 'r1', url: 'https://notion.so/r1', name: 'Far Nomo', city: 'Costa Brava', area: 'Llafranc', cuisine: 'Japanese', meals: ['Lunch'], tags: ['Sea view'], price: '', favourite: true, method: 'CoverManager',
-  bookingLink: 'https://book.example/far', platformId: '', website: '', phone: '+34 972 000 000', whatsapp: '', card: 'Unknown', policy: '', notes: '', lastVisit: null, visits: 0, wishlist: '', why: '', added: '2026-11-02', rating: null, autoBooking: '', autoNotes: '', autoBook: false, cardStatus: 'Unknown', address: '', hours: '', myNotes: '' });
+  bookingLink: 'https://book.example/far', platformId: '', website: '', phone: '+34 972 000 000', whatsapp: '', card: 'Unknown', policy: '', notes: '', lastVisit: null, visits: 0, wishlist: '', why: '', added: '2026-11-02', rating: null, autoBooking: '', autoNotes: '', autoBook: false, cardStatus: 'Unknown', address: '', exactMap: '', hours: '', myNotes: '' });
 assert.equal((await req('/api/restaurants/list')).status, 405, 'POST only');
 res = await post('/api/restaurants/update', { id: RID, fields: { card: 'Yes - deposit', visits: 2, lastVisit: '2026-11-07', policy: 'EUR 20 per person' } }); r = await res.json();
 assert.equal(res.status, 200, JSON.stringify(r)); assert.equal(r.restaurant.card, 'Yes - deposit'); assert.equal(r.restaurant.visits, 2);
@@ -327,7 +329,7 @@ res = await post('/api/restaurants/share', { text: 'Casa Orellana\nCalle Orellan
 assert.equal(res.status, 200, JSON.stringify(r)); assert.equal(r.existing, false); assert.equal(r.resolved.city, 'Madrid');
 let sp = JSON.parse(calls.filter(c => c.url.endsWith('/v1/pages')).at(-1).init.body).properties;
 assert.equal(sp.Name.title[0].text.content, 'Casa Orellana'); assert.deepEqual(sp.Wishlist, { select: { name: 'Want to try' } }); assert.match(sp.Notes.rich_text[0].text.content, /maps\.app\.goo\.gl\/abc123/);
-assert.ok(!calls.some(c => c.url.includes('maps.app.goo.gl')), 'name and address came with the share, so no lookup is needed');
+assert.ok(calls.some(c => c.url.includes('maps.app.goo.gl')), 'still checks for an exact pin when name and address are present');
 res = await post('/api/restaurants/share', { url: 'https://maps.app.goo.gl/xyz' }); r = await res.json();
 assert.equal(res.status, 200, JSON.stringify(r)); assert.equal(r.resolved.name, 'Casa Julián de Tolosa'); assert.equal(r.resolved.city, 'Madrid'); assert.match(r.resolved.address, /Cava Baja/);
 res = await post('/api/restaurants/share', { text: 'Far Nomo\nLlafranc\nhttps://maps.app.goo.gl/q' }); r = await res.json();
