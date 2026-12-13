@@ -1,7 +1,7 @@
 {
-  "observed_at": "2026-12-08T09:23:57Z",
-  "source_sha256": "61ba68cf37c77a2545913ce49e4d390ba99da253e935d77bf7b410e641858cd2",
-  "source_bytes": 151966,
+  "observed_at": "2026-12-13T12:26:10.741913Z",
+  "source_sha256": "ddffa9471fef02764643c910c50a3f6e6ea15be9473a013137bbea3d97aa8dbd",
+  "source_bytes": 160047,
   "service": "calorie-tracker",
   "environment": "production",
   "migration_history_verified": false,
