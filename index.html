@@ -34,7 +34,7 @@
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--ink);
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-body { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+body { padding-bottom: calc(150px + env(safe-area-inset-bottom)); }
 button { font: inherit; color: inherit; cursor: pointer; }
 input, select { font: inherit; color: inherit; }
 .wrap { max-width: 560px; margin: 0 auto; padding: calc(12px + env(safe-area-inset-top)) 16px 0; }
@@ -64,6 +64,11 @@ input, select { font: inherit; color: inherit; }
 .bar.eat > i { background: var(--eat); } .bar.burn > i { background: var(--burn); }
 .netline { margin-top: 12px; text-align: center; font-size: 14px; color: var(--muted); }
 .netline b { color: var(--ink); }
+.estline { margin-top: 12px; text-align: center; font-size: 13px; color: var(--muted); background: var(--eat-soft); border-radius: 10px; padding: 7px 10px; }
+.estbadge { display: inline-block; border-radius: 6px; padding: 1px 7px; font-size: 11px; margin-left: 6px; vertical-align: 1px; background: var(--eat-soft); color: var(--eat); font-weight: 600; }
+.photobox { border-radius: 14px; border: 1px dashed var(--line); background: var(--card); min-height: 120px; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; gap: 8px; overflow: hidden; }
+.photobox img { width: 100%; display: block; }
+.savedline { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 14px; color: var(--burn); font-weight: 600; }
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .stat { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px; }
 .stat .lbl { font-size: 12px; color: var(--muted); }
@@ -151,7 +156,7 @@ pre.raw { white-space: pre-wrap; word-break: break-all; font-size: 11px; max-hei
 
 <script>
 'use strict';
-const BUILD = '2026-10-31.5';
+const BUILD = '2026-12-16.1';
 const STORE_KEY = 'intake.v1';
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KCAL_PER_KG = 7700;
@@ -190,7 +195,7 @@ let view = 'today';
 let viewDate = ymd(new Date());
 let trendDays = 14;
 
-function blank() { return { entries: {}, foods: {}, fit: {}, settings: { baseUrl: '', appKey: '' }, sync: null }; }
+function blank() { return { entries: {}, foods: {}, fit: {}, settings: { baseUrl: '', appKey: '', scanUrl: '', scanKey: '', intakeUrl: '', intakeKey: '' }, sync: null }; }
 function load() {
   try { return Object.assign(blank(), JSON.parse(localStorage.getItem(STORE_KEY) || '{}')); }
   catch { return blank(); }
@@ -246,6 +251,7 @@ function logEntry(spec) {
     S.entries[id] = Object.assign({ id, qty: 1, createdAt: Date.now(), updatedAt: Date.now() }, spec, { name: spec.name.trim() });
   }
   save();
+  queueIntakePush(spec.date);
   return { id, merged: !!hit };
 }
 
@@ -278,6 +284,69 @@ function macroText(e, times) {
   const q = times ? e.qty : 1;
   return hasMacros(e) ? `${times && e.qty > 1 ? 'total ' : ''}P ${Math.round(e.unitP * q)} · C ${Math.round(e.unitC * q)} · F ${Math.round(e.unitF * q)}` : '';
 }
+
+/* scan-estimate module (testable) */
+const SCAN_LIMITS = { kcalMin: 1, kcalMax: 4000, macroMax: 500 };
+function validateEstimate(est) {
+  const problems = [];
+  const v = { name: String(est && est.name || '').trim(), kcal: Math.round(Number(est && est.kcal)),
+    p: numOrNull(est && est.p), c: numOrNull(est && est.c), f: numOrNull(est && est.f) };
+  if (!v.name) problems.push('no dish name');
+  if (!(v.kcal >= SCAN_LIMITS.kcalMin && v.kcal <= SCAN_LIMITS.kcalMax)) problems.push('calories outside 1-4,000');
+  for (const k of ['p', 'c', 'f']) if (v[k] !== null && !(v[k] >= 0 && v[k] <= SCAN_LIMITS.macroMax)) problems.push(k + ' outside 0-500 g');
+  return { ok: problems.length === 0, value: v, problems };
+}
+function saveScanEntry(est, scanId, meal, date, note) {
+  const chk = validateEstimate(est); if (!chk.ok) return { ok: false, problems: chk.problems };
+  const v = chk.value, existing = Object.values(S.entries).find(e => e.scanId === scanId && !e.deleted);
+  if (existing) {
+    Object.assign(existing, { name: v.name, unitKcal: v.kcal, unitP: v.p, unitC: v.c, unitF: v.f, meal, note: note || '', updatedAt: Date.now() });
+    save(); return { ok: true, id: existing.id, updated: true };
+  }
+  const id = uid();
+  S.entries[id] = { id, scanId, date, meal, name: v.name, unitKcal: v.kcal, unitP: v.p, unitC: v.c, unitF: v.f,
+    qty: 1, estimate: true, note: note || '', createdAt: Date.now(), updatedAt: Date.now() };
+  save(); return { ok: true, id, updated: false };
+}
+function undoScan(scanId) {
+  const e = Object.values(S.entries).find(x => x.scanId === scanId && !x.deleted);
+  if (!e) return false;
+  e.deleted = 1; e.deletedAt = Date.now(); save(); return true;
+}
+function estimateSummary(date) {
+  const es = liveEntries(date).filter(e => e.estimate);
+  return { hasEstimate: es.length > 0, count: es.length, estKcal: es.reduce((a, e) => a + e.unitKcal * e.qty, 0) };
+}
+/* Aggregate-only: daily totals, never meal names, items or photos. */
+function intakePayload(date) {
+  const es = liveEntries(date), mt = macroTotals(date), est = estimateSummary(date);
+  return { date, kcal: Math.round(es.reduce((a, e) => a + e.unitKcal * e.qty, 0)),
+    protein: Math.round(mt.p), carbs: Math.round(mt.c), fat: Math.round(mt.f),
+    hasEstimate: est.hasEstimate, estimateKcal: Math.round(est.estKcal), empty: es.length === 0, updatedAt: new Date().toISOString() };
+}
+let intakePushing = false;
+const intakeQueue = new Set();
+let intakeTimer = null;
+function queueIntakePush(date) {
+  intakeQueue.add(date);
+  clearTimeout(intakeTimer);
+  intakeTimer = setTimeout(() => { const ds = [...intakeQueue]; intakeQueue.clear(); pushIntake(ds); }, 1500);
+}
+async function pushIntake(dates) {
+  if (intakePushing) { dates.forEach(d => queueIntakePush(d)); return; }
+  const base = (S.settings.intakeUrl || '').trim().replace(/\/$/, '');
+  if (!/^https?:\/\//.test(base) || !S.settings.intakeKey) { S.intakeSync = { at: Date.now(), ok: false, message: 'Intake sync not set up yet. Add it in Settings under Intake sync.' }; save(); return; }
+  intakePushing = true;
+  try {
+    for (const d of dates) {
+      const res = await fetch(`${base}/api/intake`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Intake-Key': S.settings.intakeKey }, body: JSON.stringify(intakePayload(d)) });
+      if (!res.ok) { const b = await res.json().catch(() => null); throw new Error((b && b.error) || `Intake service returned ${res.status}`); }
+    }
+    S.intakeSync = { at: Date.now(), ok: true, message: '' };
+  } catch (e) { S.intakeSync = { at: Date.now(), ok: false, message: e.message || String(e) }; }
+  intakePushing = false; save();
+}
+/* end scan-estimate module */
 
 /* ---------- Fitbit data (cached per day, written by sync) ---------- */
 function fitDay(date) { return S.fit[date] || {}; }
@@ -337,6 +406,7 @@ async function sync(days = 14) {
     S.sync = { at: Date.now(), ok: false, message: e.message || String(e), needsReconnect: /reconnect/i.test(e.message || '') };
   }
   syncing = false; save(); render();
+  { const t0 = ymd(new Date()); pushIntake([t0, addDays(t0, -1)]); }
 }
 
 /* ---------- rendering ---------- */
@@ -368,6 +438,7 @@ function todayHtml() {
   const max = Math.max(inK, outK || 0, 1);
   const net = outK === null ? null : inK - outK;
   const mt = macroTotals(viewDate), yest = addDays(viewDate, -1);
+  const est = estimateSummary(viewDate);
   const meals = MEALS.map(m => {
     const es = liveEntries(viewDate).filter(e => e.meal === m).sort((a, b) => a.createdAt - b.createdAt);
     const sub = es.reduce((a, e) => a + e.unitKcal * e.qty, 0);
@@ -377,7 +448,7 @@ function todayHtml() {
         <span class="mealact">${canCopy ? `<button class="addmini" data-copy="${m}">Copy yesterday</button>` : ''}<button class="addmini" data-add="${m}">+ Add</button></span></div>
       ${es.map(e => {
         const detail = [e.grams ? `${e.grams} g${e.qty > 1 ? ' each' : ''}` : '', macroText(e, true)].filter(Boolean).join(' · ');
-        return `<button class="entry" data-edit="${e.id}"><span class="nm"><span class="name">${esc(e.name)}${e.qty > 1 ? `<span class="qty">× ${e.qty}</span>` : ''}</span>${detail ? `<span class="sub">${esc(detail)}</span>` : ''}</span>
+        return `<button class="entry" data-edit="${e.id}"><span class="nm"><span class="name">${esc(e.name)}${e.estimate ? `<span class="estbadge">≈ photo estimate</span>` : ''}${e.qty > 1 ? `<span class="qty">× ${e.qty}</span>` : ''}</span>${detail ? `<span class="sub">${esc(detail)}</span>` : ''}</span>
           <span class="num">${fmt(e.unitKcal * e.qty)}</span></button>`;
       }).join('')}
     </section>`;
@@ -393,9 +464,9 @@ function todayHtml() {
   <div class="stack">
     <div class="card">
       <div class="sumgrid">
-        <div><div class="lbl">Eaten</div><div class="val num eat-c">${fmt(inK)}</div><div class="unit">kcal</div></div>
+        <div><div class="lbl">Eaten</div><div class="val num eat-c">${est.hasEstimate ? '≈' : ''}${fmt(inK)}</div><div class="unit">kcal${isToday && est.hasEstimate ? ' so far' : ''}</div></div>
         <div><div class="lbl">Burned</div><div class="val num burn-c">${outK === null ? '—' : fmt(outK)}</div><div class="unit">kcal${isToday && outK !== null ? ' so far' : ''}</div></div>
-        <div><div class="lbl">Net</div><div class="val num">${net === null ? '—' : signed(net)}</div><div class="unit">${net === null ? 'no burn data' : net <= 0 ? 'deficit' : 'surplus'}</div></div>
+        <div><div class="lbl">Net</div><div class="val num">${net === null ? '—' : (est.hasEstimate ? '≈' : '') + signed(net)}</div><div class="unit">${net === null ? 'no burn data' : est.hasEstimate ? 'provisional' : net <= 0 ? 'deficit' : 'surplus'}</div></div>
       </div>
       <div class="bars">
         <div class="bar eat"><i style="width:${(inK / max) * 100}%"></i></div>
@@ -403,6 +474,7 @@ function todayHtml() {
       </div>
       ${mt.n ? `<div class="macros num">Protein <b>${fmt(mt.p)} g</b> · Carbs <b>${fmt(mt.c)} g</b> · Fat <b>${fmt(mt.f)} g</b>${mt.n < mt.total ? `<div style="font-size:12px">from ${mt.n} of ${mt.total} items that have nutrient data</div>` : ''}</div>` : ''}
       ${outK !== null && f.activeKcal != null ? `<div class="macros num">Active <b>${fmt(f.activeKcal)} kcal</b> · resting and other <b>${fmt(Math.max(0, outK - f.activeKcal))} kcal</b></div>` : ''}
+      ${est.hasEstimate ? `<div class="estline">≈ ${fmt(est.estKcal)} kcal ${est.count > 1 ? 'come' : 'comes'} from ${est.count > 1 ? est.count + ' photo estimates' : 'a photo estimate'}, not checked ${est.count > 1 ? 'entries' : 'entry'}</div>` : ''}
       ${outK === null ? `<div class="netline">Burned calories appear once your Fitbit is connected in Settings.</div>` : ''}
     </div>
     <div class="stats">
@@ -414,7 +486,7 @@ function todayHtml() {
     ${bodyTiles(viewDate)}
     ${meals}
   </div>
-  <button class="fab" data-add="${defaultMeal()}">+ Add food</button>`;
+  ${S.settings.scanUrl ? `<button class="fab" data-scan>📷 Scan a meal</button>` : ''}`;
 }
 
 function bodyTiles(date) {
@@ -540,6 +612,13 @@ function settingsHtml() {
         <button class="btn ghost" data-act="sync-30">Sync last 30 days</button>
       </div>
       <div id="checkOut"></div>
+      <h3 style="margin-top:18px">Intake sync</h3>
+      <p class="muted" style="font-size:13px">Shares only your daily totals (kcal, protein, carbs, fat, estimate flag) with MyDay through a separate small service. No meals or photos are stored there.</p>
+      <label class="lbl2">Intake service address</label>
+      <input class="field" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl)}" placeholder="https://meal-scan.yourname.workers.dev">
+      <label class="lbl2">Intake write key</label>
+      <input class="field" id="intakeKey" type="password" autocomplete="off" value="${esc(S.settings.intakeKey)}" placeholder="paste your intake write key">
+      ${S.intakeSync ? `<p class="muted" style="font-size:12px;margin:6px 2px 0">${S.intakeSync.ok ? `Intake synced ${new Date(S.intakeSync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : `Intake sync failed ${new Date(S.intakeSync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: ${esc(S.intakeSync.message)}`}</p>` : ''}
       ${s ? `<div class="errbox" style="${s.ok ? 'background:var(--burn-soft)' : ''}"><b>Last sync ${new Date(s.at).toLocaleString()}:</b><br>${esc(s.message).replace(/\n/g, '<br>')}${s.needsReconnect ? '<br><b>Google needs you to connect again. Tap “Connect Google Health”.</b>' : ''}</div>` : ''}
     </div>
     ${coverageHtml()}
@@ -566,6 +645,7 @@ function settingsHtml() {
 /* ---------- events ---------- */
 function bind(root) {
   root.querySelectorAll('[data-add]').forEach(b => b.onclick = () => openAdd(b.dataset.add));
+  root.querySelectorAll('[data-scan]').forEach(b => b.onclick = () => openPhotoScan(defaultMeal()));
   root.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copyMeal(b.dataset.copy));
   root.querySelectorAll('[data-fooddel]').forEach(b => b.onclick = () => {
     const f = S.foods[b.dataset.fooddel]; if (!f) return;
@@ -607,6 +687,10 @@ async function act(a) {
 function saveConn() {
   S.settings.appKey = ($('appKey') ? $('appKey').value : S.settings.appKey).trim();
   S.settings.baseUrl = ($('baseUrl') ? $('baseUrl').value : S.settings.baseUrl).trim();
+  S.settings.scanUrl = ($('scanUrl') ? $('scanUrl').value : S.settings.scanUrl).trim();
+  S.settings.scanKey = ($('scanKey') ? $('scanKey').value : S.settings.scanKey).trim();
+  S.settings.intakeUrl = ($('intakeUrl') ? $('intakeUrl').value : S.settings.intakeUrl).trim();
+  S.settings.intakeKey = ($('intakeKey') ? $('intakeKey').value : S.settings.intakeKey).trim();
   save();
 }
 
@@ -738,6 +822,68 @@ function openAdd(meal) {
   setTimeout(() => name.focus(), 50);
 }
 
+/* ---------- photo scan -> estimate ---------- */
+async function analyzePhoto(file, note) {
+  if (!S.settings.scanUrl) throw new Error('Photo scan is not set up yet. Add the scan service address in Settings, or add the meal by hand. Nothing was saved.');
+  const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); });
+  let res;
+  try {
+    res = await fetch(S.settings.scanUrl.replace(/\/$/, '') + '/scan', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scan-Key': S.settings.scanKey || '' },
+      body: JSON.stringify({ image: String(dataUrl).split(',')[1], note: note || '' }) });
+  } catch { throw new Error('The scan service is unreachable right now. Nothing was saved - try again, or add the meal by hand.'); }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((body && body.error) || `The scan service answered with an error (${res.status}). Nothing was saved - try again, or add the meal by hand.`);
+  return body;
+}
+function openPhotoScan(meal) {
+  let chosenMeal = meal, scanId = null, savedId = null, busy = false, lastFile = null;
+  openSheet(`
+    <h2>Photo scan</h2>
+    ${mealChipsHtml('psMeals', chosenMeal)}
+    <div class="photobox" id="psBox" style="margin-top:10px">📷 meal photo</div>
+    <div class="row" style="margin-top:10px"><label class="btn ghost" style="flex:1;text-align:center" for="psFile">Take / choose photo</label><input type="file" id="psFile" accept="image/*" capture="environment" hidden></div>
+    <p class="muted" id="psMsg" style="font-size:14px;margin:8px 2px 0">The photo is sent to Gemini to estimate nutrition. It is never shown in MyDay.</p>
+    <div id="psResult"></div>
+    <div class="row" style="margin-top:12px"><button class="btn ghost" id="psClose" style="flex:1">Close</button></div>`);
+  bindChips('psMeals', m => { chosenMeal = m; });
+  $('psClose').onclick = () => { closeSheet(); render(); };
+  $('psFile').onchange = e => { const f = e.target.files && e.target.files[0]; if (f) { lastFile = f; analyzeAndSave(''); } };
+  const showResult = v => {
+    if (lastFile) { const img = document.createElement('img'); img.alt = 'Meal photo'; img.src = URL.createObjectURL(lastFile); const box = $('psBox'); if (box) { box.textContent = ''; box.appendChild(img); } }
+    const mac = x => (x === null || x === undefined ? '—' : '≈' + x + ' g');
+    $('psResult').innerHTML = `
+      <div class="card" style="margin-top:12px;padding:12px 14px">
+        <div style="font-weight:650">${esc(v.name)}<span class="estbadge">≈ estimate</span></div>
+        <div class="num" style="font-size:26px;font-weight:700;color:var(--eat);margin-top:4px">≈${fmt(v.kcal)} <span style="font-size:13px;color:var(--muted);font-weight:400">kcal</span></div>
+        <div class="muted num" style="font-size:14px;margin-top:2px">Protein <b>${mac(v.p)}</b> · Carbs <b>${mac(v.c)}</b> · Fat <b>${mac(v.f)}</b></div>
+      </div>
+      <span class="lbl2">Optional note for things the camera can't see · saving a note recalculates the estimate with it</span>
+      <div class="row"><input class="field" id="psNote" placeholder='e.g. "ate half the fries", "dressing on the side"' style="flex:1"><button class="btn" id="psNoteGo">Save note</button></div>
+      <div class="savedline">✓ Saved to ${esc(chosenMeal)} as an estimate</div>
+      <div class="row" style="margin-top:12px"><button class="btn eat" id="psEdit" style="flex:1">Edit entry</button><button class="btn ghost" id="psUndo">Undo</button></div>`;
+    $('psMsg').textContent = 'The photo is sent to Gemini to estimate nutrition. It is never shown in MyDay.';
+    $('psNoteGo').onclick = () => analyzeAndSave($('psNote').value.trim());
+    $('psEdit').onclick = () => { closeSheet(); openEdit(savedId); };
+    $('psUndo').onclick = () => { if (scanId) undoScan(scanId); closeSheet(); render(); queueIntakePush(viewDate); toast('Estimate removed'); };
+  };
+  const analyzeAndSave = async note => {
+    if (busy) return; busy = true;
+    if (!scanId) scanId = 'scan-' + uid();
+    $('psMsg').textContent = note ? 'Recalculating with your note…' : 'Estimating…';
+    try {
+      const est = await analyzePhoto(lastFile, note);
+      const chk = validateEstimate(est);
+      if (!chk.ok) { $('psMsg').textContent = `The estimate looked wrong (${chk.problems.join(', ')}). Nothing saved - add the meal by hand instead.`; busy = false; return; }
+      const r = saveScanEntry(chk.value, scanId, chosenMeal, viewDate, note);
+      savedId = r.id;
+      showResult(chk.value);
+      queueIntakePush(viewDate);
+      render();
+    } catch (e2) { $('psMsg').textContent = e2.message || String(e2); }
+    busy = false;
+  };
+}
+
 function openScan(meal) {
   let stream = null, timer = null, busy = false;
   openSheet(`
@@ -840,6 +986,7 @@ function undoLog(id, merged) {
   if (merged && e.qty > 1) { e.qty -= 1; e.updatedAt = Date.now(); }
   else { e.deleted = 1; e.deletedAt = Date.now(); }
   save(); render();
+  queueIntakePush(e.date);
 }
 function copyMeal(meal) {
   const src = liveEntries(addDays(viewDate, -1)).filter(e => e.meal === meal);
@@ -850,6 +997,7 @@ function copyMeal(meal) {
     return id;
   });
   save(); render();
+  queueIntakePush(viewDate);
   toast(`Copied ${ids.length} item${ids.length > 1 ? 's' : ''} from yesterday`, 'Undo', () => {
     ids.forEach(i => { S.entries[i].deleted = 1; S.entries[i].deletedAt = Date.now(); });
     save(); render();
@@ -913,9 +1061,11 @@ function openEdit(id) {
       note = 'Saved. Your saved food uses these numbers too.';
     }
     save(); closeSheet(); render(); toast(note);
+    queueIntakePush(e.date);
   };
   $('eDel').onclick = () => {
     e.deleted = 1; e.deletedAt = Date.now(); save(); closeSheet(); render();
+    queueIntakePush(e.date);
     toast('Deleted', 'Undo', () => { delete e.deleted; delete e.deletedAt; save(); render(); });
   };
   $('eClose').onclick = closeSheet;
@@ -959,6 +1109,7 @@ function importData(ev) {
       }
       for (const [date, v] of Object.entries(d.fit || {})) S.fit[date] = Object.assign({}, v, S.fit[date] || {});
       save(); render(); toast(`Imported ${added} entries`);
+      { const cutoff = addDays(ymd(new Date()), -31); [...new Set(Object.values(S.entries).map(x => x.date))].filter(x => x >= cutoff).forEach(queueIntakePush); }
     } catch (e) { toast('Import failed: ' + e.message); }
   };
   r.readAsText(file);
