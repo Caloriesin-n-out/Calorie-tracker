@@ -156,7 +156,7 @@ pre.raw { white-space: pre-wrap; word-break: break-all; font-size: 11px; max-hei
 
 <script>
 'use strict';
-const BUILD = '2026-12-16.1';
+const BUILD = '2026-12-16.2';
 const STORE_KEY = 'intake.v1';
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KCAL_PER_KG = 7700;
@@ -197,8 +197,10 @@ let trendDays = 14;
 
 function blank() { return { entries: {}, foods: {}, fit: {}, settings: { baseUrl: '', appKey: '', scanUrl: '', scanKey: '', intakeUrl: '', intakeKey: '' }, sync: null }; }
 function load() {
-  try { return Object.assign(blank(), JSON.parse(localStorage.getItem(STORE_KEY) || '{}')); }
-  catch { return blank(); }
+  try {
+    const state = blank(), stored = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+    return Object.assign(state, stored, { settings: Object.assign(state.settings, stored?.settings) });
+  } catch { return blank(); }
 }
 function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); }
@@ -389,7 +391,7 @@ let syncing = false;
 async function sync(days = 14) {
   if (syncing) return;
   if (!S.settings.appKey) { S.sync = { at: Date.now(), ok: false, message: 'Not set up yet. Open Settings to connect.' }; save(); render(); return; }
-  syncing = true; render();
+  syncing = true; if (view !== 'settings') render();
   try {
     const to = ymd(new Date());
     const out = await api(`/api/days?from=${addDays(to, -(days - 1))}&to=${to}`);
@@ -405,7 +407,11 @@ async function sync(days = 14) {
   } catch (e) {
     S.sync = { at: Date.now(), ok: false, message: e.message || String(e), needsReconnect: /reconnect/i.test(e.message || '') };
   }
-  syncing = false; save(); render();
+  syncing = false; save();
+  if (view === 'settings') {
+    $('healthSyncOut').innerHTML = healthSyncHtml();
+    $('healthCoverage').innerHTML = coverageHtml();
+  } else render();
   { const t0 = ymd(new Date()); pushIntake([t0, addDays(t0, -1)]); }
 }
 
@@ -586,8 +592,12 @@ function trendsHtml() {
   </div>`;
 }
 
-function settingsHtml() {
+function healthSyncHtml() {
   const s = S.sync;
+  return s ? `<div class="errbox" style="${s.ok ? 'background:var(--burn-soft)' : ''}"><b>Last sync ${new Date(s.at).toLocaleString()}:</b><br>${esc(s.message).replace(/\n/g, '<br>')}${s.needsReconnect ? '<br><b>Google needs you to connect again. Tap “Connect Google Health”.</b>' : ''}</div>` : '';
+}
+
+function settingsHtml() {
   const nDemo = Object.keys(S.entries).filter(k => k.startsWith('demo-')).length;
   const foods = liveFoods();
   const foodsCard = foods.length ? `<div class="card"><h3>My foods</h3>
@@ -615,13 +625,13 @@ function settingsHtml() {
       <h3 style="margin-top:18px">Intake sync</h3>
       <p class="muted" style="font-size:13px">Shares only your daily totals (kcal, protein, carbs, fat, estimate flag) with MyDay through a separate small service. No meals or photos are stored there.</p>
       <label class="lbl2">Intake service address</label>
-      <input class="field" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl)}" placeholder="https://meal-scan.yourname.workers.dev">
+      <input class="field" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl)}" placeholder="https://your-intake-service.workers.dev">
       <label class="lbl2">Intake write key</label>
       <input class="field" id="intakeKey" type="password" autocomplete="off" value="${esc(S.settings.intakeKey)}" placeholder="paste your intake write key">
       ${S.intakeSync ? `<p class="muted" style="font-size:12px;margin:6px 2px 0">${S.intakeSync.ok ? `Intake synced ${new Date(S.intakeSync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : `Intake sync failed ${new Date(S.intakeSync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: ${esc(S.intakeSync.message)}`}</p>` : ''}
-      ${s ? `<div class="errbox" style="${s.ok ? 'background:var(--burn-soft)' : ''}"><b>Last sync ${new Date(s.at).toLocaleString()}:</b><br>${esc(s.message).replace(/\n/g, '<br>')}${s.needsReconnect ? '<br><b>Google needs you to connect again. Tap “Connect Google Health”.</b>' : ''}</div>` : ''}
+      <div id="healthSyncOut">${healthSyncHtml()}</div>
     </div>
-    ${coverageHtml()}
+    <div id="healthCoverage" style="display:contents">${coverageHtml()}</div>
     <div class="card">
       <h3>Your data</h3>
       <p class="muted">Your food log lives on this device. Export a backup now and then.</p>
@@ -685,12 +695,10 @@ async function act(a) {
   if (a === 'import') $('importFile').onchange = importData;
 }
 function saveConn() {
-  S.settings.appKey = ($('appKey') ? $('appKey').value : S.settings.appKey).trim();
-  S.settings.baseUrl = ($('baseUrl') ? $('baseUrl').value : S.settings.baseUrl).trim();
-  S.settings.scanUrl = ($('scanUrl') ? $('scanUrl').value : S.settings.scanUrl).trim();
-  S.settings.scanKey = ($('scanKey') ? $('scanKey').value : S.settings.scanKey).trim();
-  S.settings.intakeUrl = ($('intakeUrl') ? $('intakeUrl').value : S.settings.intakeUrl).trim();
-  S.settings.intakeKey = ($('intakeKey') ? $('intakeKey').value : S.settings.intakeKey).trim();
+  for (const id of ['appKey', 'baseUrl', 'intakeUrl', 'intakeKey']) {
+    const field = $(id);
+    if (field) S.settings[id] = field.value.trim();
+  }
   save();
 }
 
