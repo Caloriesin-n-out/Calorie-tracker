@@ -156,7 +156,7 @@ pre.raw { white-space: pre-wrap; word-break: break-all; font-size: 11px; max-hei
 
 <script>
 'use strict';
-const BUILD = '2026-12-16.2';
+const BUILD = '2026-12-17.1';
 const STORE_KEY = 'intake.v1';
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KCAL_PER_KG = 7700;
@@ -328,25 +328,60 @@ function intakePayload(date) {
 }
 let intakePushing = false;
 const intakeQueue = new Set();
-let intakeTimer = null;
+let intakeTimer = null, lastIntakeWrite = 0;
+let intakeAutoDate = '', intakeAutoAt = 0;
+function intakeConfig() {
+  const base = (S.settings.intakeUrl || '').trim().replace(/\/$/, '');
+  return /^https?:\/\//.test(base) && S.settings.intakeKey ? { base, key: S.settings.intakeKey } : null;
+}
 function queueIntakePush(date) {
+  if (!intakeConfig()) return;
   intakeQueue.add(date);
   clearTimeout(intakeTimer);
-  intakeTimer = setTimeout(() => { const ds = [...intakeQueue]; intakeQueue.clear(); pushIntake(ds); }, 1500);
+  intakeTimer = setTimeout(flushIntake, 1500);
 }
-async function pushIntake(dates) {
-  if (intakePushing) { dates.forEach(d => queueIntakePush(d)); return; }
-  const base = (S.settings.intakeUrl || '').trim().replace(/\/$/, '');
-  if (!/^https?:\/\//.test(base) || !S.settings.intakeKey) { S.intakeSync = { at: Date.now(), ok: false, message: 'Intake sync not set up yet. Add it in Settings under Intake sync.' }; save(); return; }
+function syncTodayIntake() {
+  const date = ymd(new Date()), at = Date.now();
+  if (!intakeConfig() || (date === intakeAutoDate && at - intakeAutoAt < 60_000)) return;
+  intakeAutoDate = date; intakeAutoAt = at;
+  queueIntakePush(date);
+}
+function setIntakeSync(date, ok, message = '') {
+  S.intakeSync = { date, at: Date.now(), ok, message };
+  if (date === ymd(new Date())) S.intakeTodaySync = S.intakeSync;
+  save();
+  const status = $('intakeStatus');
+  if (status) status.textContent = intakeStatusText();
+}
+function intakeStatusText() {
+  const date = ymd(new Date());
+  const s = S.intakeTodaySync?.date === date ? S.intakeTodaySync : S.intakeSync;
+  if (!s) return '';
+  const time = new Date(s.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return `Intake ${s.ok ? 'synced' : 'sync failed'}${s.date ? ' (' + dayLabel(s.date) + ')' : ''} ${time}${s.ok ? '' : ': ' + s.message}`;
+}
+async function flushIntake() {
+  if (intakePushing || !intakeQueue.size) return;
   intakePushing = true;
   try {
-    for (const d of dates) {
-      const res = await fetch(`${base}/api/intake`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Intake-Key': S.settings.intakeKey }, body: JSON.stringify(intakePayload(d)) });
-      if (!res.ok) { const b = await res.json().catch(() => null); throw new Error((b && b.error) || `Intake service returned ${res.status}`); }
+    while (intakeQueue.size) {
+      // The service shares one KV key across dates. Space writes from this tab after completion.
+      const wait = Math.max(0, 1200 - (Date.now() - lastIntakeWrite));
+      if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+      const config = intakeConfig();
+      if (!config) { intakeQueue.clear(); break; }
+      const today = ymd(new Date());
+      const date = intakeQueue.has(today) ? today : intakeQueue.values().next().value;
+      intakeQueue.delete(date);
+      try {
+        const res = await fetch(`${config.base}/api/intake`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Intake-Key': config.key },
+          body: JSON.stringify(intakePayload(date)), signal: globalThis.AbortSignal?.timeout?.(12000) });
+        const msg = res.status === 401 || res.status === 403 ? 'The service rejected the intake write key.' : `Intake service returned ${res.status}.`;
+        setIntakeSync(date, res.ok, res.ok ? '' : msg);
+      } catch { setIntakeSync(date, false, 'Could not reach the intake service.'); }
+      finally { lastIntakeWrite = Date.now(); }
     }
-    S.intakeSync = { at: Date.now(), ok: true, message: '' };
-  } catch (e) { S.intakeSync = { at: Date.now(), ok: false, message: e.message || String(e) }; }
-  intakePushing = false; save();
+  } finally { intakePushing = false; }
 }
 /* end scan-estimate module */
 
@@ -412,7 +447,6 @@ async function sync(days = 14) {
     $('healthSyncOut').innerHTML = healthSyncHtml();
     $('healthCoverage').innerHTML = coverageHtml();
   } else render();
-  { const t0 = ymd(new Date()); pushIntake([t0, addDays(t0, -1)]); }
 }
 
 /* ---------- rendering ---------- */
@@ -628,7 +662,9 @@ function settingsHtml() {
       <input class="field" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl)}" placeholder="https://your-intake-service.workers.dev">
       <label class="lbl2">Intake write key</label>
       <input class="field" id="intakeKey" type="password" autocomplete="off" value="${esc(S.settings.intakeKey)}" placeholder="paste your intake write key">
-      ${S.intakeSync ? `<p class="muted" style="font-size:12px;margin:6px 2px 0">${S.intakeSync.ok ? `Intake synced ${new Date(S.intakeSync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : `Intake sync failed ${new Date(S.intakeSync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: ${esc(S.intakeSync.message)}`}</p>` : ''}
+      <p class="muted" style="font-size:12px">Use Save above after changing these fields.</p>
+      <button class="btn ghost" data-act="sync-intake">Sync today's intake</button>
+      <p id="intakeStatus" role="status" class="muted" style="font-size:12px;margin:6px 2px 0">${esc(intakeStatusText())}</p>
       <div id="healthSyncOut">${healthSyncHtml()}</div>
     </div>
     <div id="healthCoverage" style="display:contents">${coverageHtml()}</div>
@@ -670,9 +706,17 @@ async function act(a) {
   if (a === 'prev') { viewDate = addDays(viewDate, -1); render(); }
   else if (a === 'next') { viewDate = addDays(viewDate, 1); render(); }
   else if (a === 'sync') sync();
-  else if (a === 'sync-30') { saveConn(); sync(30); }
+  else if (a === 'sync-30') {
+    saveConn(); sync(30);
+    const date = ymd(new Date()); queueIntakePush(date); queueIntakePush(addDays(date, -1));
+  }
+  else if (a === 'sync-intake') {
+    if (!intakeConfig()) return toast('Save the intake service address and write key first.');
+    $('intakeStatus').textContent = 'Sending today’s intake…';
+    queueIntakePush(ymd(new Date()));
+  }
   else if (a === 'goto-settings') { view = 'settings'; render(); }
-  else if (a === 'save-conn') { saveConn(); toast('Saved'); }
+  else if (a === 'save-conn') { saveConn(); toast('Saved'); queueIntakePush(ymd(new Date())); }
   else if (a === 'connect') {
     saveConn();
     const base = baseUrl();
@@ -1157,9 +1201,18 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { /* app works without it */ });
 }
 render();
+let lastLocalDate = ymd(new Date());
+syncTodayIntake();
 if (S.settings.appKey) sync();
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S.settings.appKey && (!S.sync || Date.now() - S.sync.at > 10 * 60 * 1000)) sync();
+  if (document.visibilityState !== 'visible') return;
+  const date = ymd(new Date());
+  if (date !== lastLocalDate && !$('overlay').innerHTML) {
+    if (viewDate === lastLocalDate) { viewDate = date; if (view === 'today') render(); }
+    lastLocalDate = date;
+  }
+  syncTodayIntake();
+  if (S.settings.appKey && (!S.sync || Date.now() - S.sync.at > 10 * 60 * 1000)) sync();
 });
 </script>
 </body>
